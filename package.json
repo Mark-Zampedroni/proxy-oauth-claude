@@ -1,0 +1,11 @@
+{
+  "name": "claude-oauth-proxy",
+  "version": "1.0.0",
+  "description": "OpenAI-compatible proxy for Anthropic Claude using OAuth tokens",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": ["claude", "anthropic", "openai", "proxy", "oauth"],
+  "license": "MIT"
+}
