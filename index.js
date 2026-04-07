@@ -3,12 +3,11 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 
 // --- Configuration ---
 const PORT = parseInt(process.env.PORT || '3456', 10);
-const ANTHROPIC_BASE_URL = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/$/, '');
-const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'claude-opus-4-20250514';
-const ANTHROPIC_API_VERSION = '2023-06-01';
+const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 
 // --- Model mapping ---
 const MODEL_MAP = {
@@ -23,515 +22,367 @@ const MODELS_LIST = [
 ].map(id => ({
   id,
   object: 'model',
-  created: 1700000000,
   owned_by: 'anthropic',
+  created: Math.floor(Date.now() / 1000),
 }));
 
-// --- Token discovery ---
-function findOAuthToken() {
-  // 1. Environment variable
-  if (process.env.ANTHROPIC_OAUTH_TOKEN) {
-    return process.env.ANTHROPIC_OAUTH_TOKEN;
-  }
+// --- Request queue (Claude CLI is single-threaded) ---
+let requestQueue = Promise.resolve();
 
-  // 2. ~/.claude/.credentials
-  const credPaths = [
-    path.join(process.env.HOME || '', '.claude', '.credentials'),
-    path.join(process.env.HOME || '', '.claude', 'credentials'),
-    path.join(process.env.HOME || '', '.claude', 'credentials.json'),
-  ];
-
-  for (const p of credPaths) {
-    try {
-      const raw = fs.readFileSync(p, 'utf-8');
-      const data = JSON.parse(raw);
-      // Token may be top-level or nested
-      const token = data.oauth_token || data.token || data.access_token;
-      if (token && token.startsWith('sk-ant-oat01-')) return token;
-      // Search all string values
-      for (const v of Object.values(data)) {
-        if (typeof v === 'string' && v.startsWith('sk-ant-oat01-')) return v;
-      }
-    } catch {
-      // file doesn't exist or isn't JSON — skip
-    }
-  }
-
-  return null;
+function enqueue(fn) {
+  const p = requestQueue.then(fn, fn);
+  requestQueue = p.catch(() => {});
+  return p;
 }
 
-const OAUTH_TOKEN = findOAuthToken();
-
-// --- Helpers ---
-function log(method, path, status, latencyMs, model) {
-  const ts = new Date().toISOString();
-  const modelStr = model ? ` model=${model}` : '';
-  console.log(`[${ts}] ${method} ${path} → ${status} (${latencyMs}ms${modelStr})`);
-}
-
-function jsonResponse(res, status, body) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(payload);
-}
-
-function errorResponse(res, status, message, type = 'invalid_request_error') {
-  jsonResponse(res, status, {
-    error: { message, type, param: null, code: null },
-  });
-}
-
-function resolveModel(model) {
-  return MODEL_MAP[model] || model || DEFAULT_MODEL;
-}
-
-function generateId() {
-  return 'chatcmpl-' + Math.random().toString(36).slice(2, 14);
-}
-
-// --- Translation: OpenAI → Anthropic ---
-function translateRequest(body) {
-  const messages = body.messages || [];
-  let system = undefined;
-  const anthropicMessages = [];
+// --- Convert OpenAI messages to a single prompt for Claude CLI ---
+function messagesToPrompt(messages, tools) {
+  const parts = [];
+  let systemPrompt = null;
 
   for (const msg of messages) {
-    if (msg.role === 'system') {
-      // Collect system messages
-      const text = typeof msg.content === 'string'
-        ? msg.content
-        : (msg.content || []).map(b => b.text || '').join('\n');
-      system = system ? system + '\n' + text : text;
-      continue;
+    const role = msg.role;
+    let content = '';
+
+    if (typeof msg.content === 'string') {
+      content = msg.content;
+    } else if (Array.isArray(msg.content)) {
+      content = msg.content
+        .filter(b => b.type === 'text')
+        .map(b => b.text)
+        .join('\n');
     }
 
-    if (msg.role === 'tool') {
-      // OpenAI tool result → Anthropic tool_result content block
-      anthropicMessages.push({
-        role: 'user',
-        content: [{
-          type: 'tool_result',
-          tool_use_id: msg.tool_call_id,
-          content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
-        }],
-      });
-      continue;
-    }
-
-    if (msg.role === 'assistant' && msg.tool_calls) {
-      // Assistant message with tool calls
-      const content = [];
-      if (msg.content) {
-        content.push({ type: 'text', text: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content) });
-      }
-      for (const tc of msg.tool_calls) {
-        content.push({
-          type: 'tool_use',
-          id: tc.id,
-          name: tc.function.name,
-          input: typeof tc.function.arguments === 'string'
-            ? JSON.parse(tc.function.arguments)
-            : tc.function.arguments,
-        });
-      }
-      anthropicMessages.push({ role: 'assistant', content });
-      continue;
-    }
-
-    // Regular user/assistant message
-    anthropicMessages.push({
-      role: msg.role,
-      content: translateContent(msg.content),
-    });
-  }
-
-  // Merge consecutive same-role messages (Anthropic requires alternating roles)
-  const merged = [];
-  for (const msg of anthropicMessages) {
-    if (merged.length > 0 && merged[merged.length - 1].role === msg.role) {
-      const prev = merged[merged.length - 1];
-      const prevContent = Array.isArray(prev.content) ? prev.content : [{ type: 'text', text: prev.content }];
-      const curContent = Array.isArray(msg.content) ? msg.content : [{ type: 'text', text: msg.content }];
-      prev.content = [...prevContent, ...curContent];
-    } else {
-      merged.push(msg);
-    }
-  }
-
-  const anthropicBody = {
-    model: resolveModel(body.model),
-    messages: merged,
-    max_tokens: body.max_tokens || 4096,
-  };
-
-  if (system) anthropicBody.system = system;
-  if (body.temperature !== undefined) anthropicBody.temperature = body.temperature;
-  if (body.top_p !== undefined) anthropicBody.top_p = body.top_p;
-  if (body.stream) anthropicBody.stream = true;
-
-  // Tools translation
-  if (body.tools && body.tools.length > 0) {
-    anthropicBody.tools = body.tools.map(t => ({
-      name: t.function.name,
-      description: t.function.description || '',
-      input_schema: t.function.parameters || { type: 'object', properties: {} },
-    }));
-  }
-
-  // Tool choice
-  if (body.tool_choice) {
-    if (body.tool_choice === 'auto') {
-      anthropicBody.tool_choice = { type: 'auto' };
-    } else if (body.tool_choice === 'none') {
-      // Don't send tools
-      delete anthropicBody.tools;
-    } else if (body.tool_choice === 'required') {
-      anthropicBody.tool_choice = { type: 'any' };
-    } else if (typeof body.tool_choice === 'object' && body.tool_choice.function) {
-      anthropicBody.tool_choice = { type: 'tool', name: body.tool_choice.function.name };
-    }
-  }
-
-  return anthropicBody;
-}
-
-function translateContent(content) {
-  if (content == null) return '';
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return String(content);
-
-  const blocks = [];
-  for (const part of content) {
-    if (part.type === 'text') {
-      blocks.push({ type: 'text', text: part.text });
-    } else if (part.type === 'image_url' && part.image_url) {
-      const url = part.image_url.url || '';
-      if (url.startsWith('data:')) {
-        const match = url.match(/^data:(image\/[^;]+);base64,(.+)$/);
-        if (match) {
-          blocks.push({
-            type: 'image',
-            source: { type: 'base64', media_type: match[1], data: match[2] },
-          });
-        }
+    if (role === 'system') {
+      systemPrompt = content;
+    } else if (role === 'user') {
+      parts.push(`[User]: ${content}`);
+    } else if (role === 'assistant') {
+      if (msg.tool_calls) {
+        const toolText = msg.tool_calls.map(tc =>
+          `[Tool Call: ${tc.function.name}(${tc.function.arguments})]\n`
+        ).join('');
+        parts.push(`[Assistant]: ${content}\n${toolText}`);
       } else {
-        blocks.push({
-          type: 'image',
-          source: { type: 'url', url },
-        });
+        parts.push(`[Assistant]: ${content}`);
+      }
+    } else if (role === 'tool') {
+      parts.push(`[Tool Result (${msg.name || msg.tool_call_id})]: ${content}`);
+    }
+  }
+
+  let prompt = '';
+  if (systemPrompt) {
+    prompt += `<system>\n${systemPrompt}\n</system>\n\n`;
+  }
+  if (tools && tools.length > 0) {
+    prompt += '<tools>\n';
+    for (const tool of tools) {
+      const fn = tool.function || tool;
+      prompt += `- ${fn.name}: ${fn.description || ''}\n`;
+      if (fn.parameters) {
+        prompt += `  Parameters: ${JSON.stringify(fn.parameters)}\n`;
       }
     }
+    prompt += '</tools>\n\n';
+    prompt += 'When you need to use a tool, respond with a JSON block:\n';
+    prompt += '```json\n{"tool_calls": [{"name": "tool_name", "arguments": {...}}]}\n```\n\n';
   }
-  return blocks.length > 0 ? blocks : '';
+  prompt += parts.join('\n\n');
+
+  return prompt;
 }
 
-// --- Translation: Anthropic → OpenAI ---
-function translateResponse(anthropicRes, model, requestId) {
-  const id = requestId || generateId();
-  const created = Math.floor(Date.now() / 1000);
+// --- Parse Claude CLI response for tool calls ---
+function parseToolCalls(text) {
+  // Check if response contains tool call JSON
+  const jsonMatch = text.match(/```json\s*\n?([\s\S]*?)\n?```/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[1]);
+      if (parsed.tool_calls && Array.isArray(parsed.tool_calls)) {
+        return {
+          content: text.replace(/```json[\s\S]*?```/, '').trim() || null,
+          tool_calls: parsed.tool_calls.map((tc, i) => ({
+            id: `call_${Date.now()}_${i}`,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments || {}),
+            },
+          })),
+        };
+      }
+    } catch {}
+  }
+  return { content: text, tool_calls: null };
+}
 
-  const message = { role: 'assistant', content: null, tool_calls: undefined };
-  const textParts = [];
-  const toolCalls = [];
+// --- Run Claude CLI ---
+function runClaude(prompt, model, stream) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--print',
+      '--permission-mode', 'bypassPermissions',
+      '--output-format', stream ? 'stream-json' : 'text',
+      '--verbose',
+    ];
 
-  for (const block of (anthropicRes.content || [])) {
-    if (block.type === 'text') {
-      textParts.push(block.text);
-    } else if (block.type === 'tool_use') {
-      toolCalls.push({
-        id: block.id,
-        type: 'function',
-        function: {
-          name: block.name,
-          arguments: JSON.stringify(block.input),
-        },
-      });
+    // Map model name
+    const anthropicModel = MODEL_MAP[model] || model;
+    if (anthropicModel) {
+      args.push('--model', anthropicModel);
     }
-  }
 
-  message.content = textParts.length > 0 ? textParts.join('') : null;
-  if (toolCalls.length > 0) message.tool_calls = toolCalls;
+    args.push(prompt);
 
-  return {
-    id,
-    object: 'chat.completion',
-    created,
-    model: model,
-    choices: [{
-      index: 0,
-      message,
-      finish_reason: mapStopReason(anthropicRes.stop_reason),
-    }],
-    usage: {
-      prompt_tokens: anthropicRes.usage?.input_tokens || 0,
-      completion_tokens: anthropicRes.usage?.output_tokens || 0,
-      total_tokens: (anthropicRes.usage?.input_tokens || 0) + (anthropicRes.usage?.output_tokens || 0),
-    },
-  };
+    const proc = spawn(CLAUDE_BIN, args, {
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+
+    proc.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`Claude CLI exited with code ${code}: ${stderr}`));
+      } else {
+        resolve(stdout);
+      }
+    });
+
+    proc.on('error', (err) => {
+      reject(err);
+    });
+  });
 }
 
-function mapStopReason(reason) {
-  switch (reason) {
-    case 'end_turn': return 'stop';
-    case 'stop_sequence': return 'stop';
-    case 'max_tokens': return 'length';
-    case 'tool_use': return 'tool_calls';
-    default: return 'stop';
-  }
-}
+// --- Run Claude CLI with streaming ---
+function runClaudeStream(prompt, model, res) {
+  const args = [
+    '--print',
+    '--permission-mode', 'bypassPermissions',
+    '--output-format', 'stream-json',
+    '--verbose',
+  ];
 
-// --- Streaming ---
-async function handleStreaming(anthropicRes, res, model) {
-  const id = generateId();
-  const created = Math.floor(Date.now() / 1000);
+  const anthropicModel = MODEL_MAP[model] || model;
+  if (anthropicModel) {
+    args.push('--model', anthropicModel);
+  }
+
+  args.push(prompt);
+
+  const proc = spawn(CLAUDE_BIN, args, {
+    env: { ...process.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const chatId = `chatcmpl-${randomHex(12)}`;
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
   });
 
-  function sendChunk(delta, finishReason = null) {
-    const chunk = {
-      id,
-      object: 'chat.completion.chunk',
-      created,
-      model,
-      choices: [{
-        index: 0,
-        delta,
-        finish_reason: finishReason,
-      }],
-    };
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-  }
+  // Send initial chunk
+  const initChunk = {
+    id: chatId,
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+  };
+  res.write(`data: ${JSON.stringify(initChunk)}\n\n`);
 
-  // Send initial role chunk
-  sendChunk({ role: 'assistant', content: '' });
-
-  let currentToolIndex = -1;
-  let inputJsonBuf = '';
-
-  const body = anthropicRes.body;
-  const decoder = new TextDecoder();
   let buffer = '';
-
-  for await (const rawChunk of body) {
-    buffer += decoder.decode(rawChunk, { stream: true });
+  proc.stdout.on('data', (data) => {
+    buffer += data.toString();
     const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
+    buffer = lines.pop(); // keep incomplete line
 
     for (const line of lines) {
-      if (line.startsWith('data: ')) {
-        const data = line.slice(6).trim();
-        if (!data || data === '[DONE]') continue;
+      if (!line.trim()) continue;
+      try {
+        const event = JSON.parse(line);
+        // Claude stream-json emits various event types
+        let text = null;
+        if (event.type === 'assistant' && event.message) {
+          // Text content
+          text = event.message;
+        } else if (event.type === 'content_block_delta') {
+          text = event.delta?.text;
+        } else if (event.type === 'result' && event.result) {
+          text = event.result;
+        } else if (typeof event === 'string') {
+          text = event;
+        }
 
-        let event;
-        try { event = JSON.parse(data); } catch { continue; }
-
-        switch (event.type) {
-          case 'content_block_start': {
-            const block = event.content_block;
-            if (block.type === 'tool_use') {
-              currentToolIndex++;
-              sendChunk({
-                tool_calls: [{
-                  index: currentToolIndex,
-                  id: block.id,
-                  type: 'function',
-                  function: { name: block.name, arguments: '' },
-                }],
-              });
-              inputJsonBuf = '';
-            }
-            break;
-          }
-          case 'content_block_delta': {
-            const delta = event.delta;
-            if (delta.type === 'text_delta') {
-              sendChunk({ content: delta.text });
-            } else if (delta.type === 'input_json_delta') {
-              inputJsonBuf += delta.partial_json;
-              sendChunk({
-                tool_calls: [{
-                  index: currentToolIndex,
-                  function: { arguments: delta.partial_json },
-                }],
-              });
-            }
-            break;
-          }
-          case 'message_delta': {
-            const finishReason = mapStopReason(event.delta?.stop_reason);
-            sendChunk({}, finishReason);
-            break;
-          }
-          // message_start, content_block_stop, message_stop — no action needed for OpenAI format
+        if (text) {
+          const chunk = {
+            id: chatId,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        }
+      } catch {
+        // Non-JSON line — treat as raw text
+        if (line.trim()) {
+          const chunk = {
+            id: chatId,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [{ index: 0, delta: { content: line }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         }
       }
     }
-  }
+  });
 
-  res.write('data: [DONE]\n\n');
-  res.end();
+  proc.stderr.on('data', () => {}); // suppress
+
+  proc.on('close', () => {
+    // Send final chunk
+    const endChunk = {
+      id: chatId,
+      object: 'chat.completion.chunk',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    };
+    res.write(`data: ${JSON.stringify(endChunk)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  proc.on('error', (err) => {
+    res.write(`data: ${JSON.stringify({ error: { message: err.message } })}\n\n`);
+    res.end();
+  });
 }
 
-// --- Auth headers ---
-function buildHeaders(incomingHeaders) {
-  const headers = {
-    'Content-Type': 'application/json',
-    'anthropic-version': ANTHROPIC_API_VERSION,
-  };
-
-  // Pass through x-api-key if present
-  if (incomingHeaders['x-api-key']) {
-    headers['x-api-key'] = incomingHeaders['x-api-key'];
-    return headers;
-  }
-
-  // Use OAuth token
-  if (OAUTH_TOKEN) {
-    headers['Authorization'] = `Bearer ${OAUTH_TOKEN}`;
-  }
-
-  return headers;
+// --- Helpers ---
+function randomHex(len) {
+  return [...Array(len)].map(() => Math.floor(Math.random() * 16).toString(16)).join('');
 }
 
-// --- Request body reader ---
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      try {
-        const raw = Buffer.concat(chunks).toString();
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch (e) {
-        reject(new Error('Invalid JSON body'));
-      }
-    });
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => resolve(body));
     req.on('error', reject);
   });
 }
 
-// --- Routes ---
-async function handleRequest(req, res) {
-  const start = Date.now();
-  const url = new URL(req.url, `http://localhost:${PORT}`);
-  const pathname = url.pathname;
+function jsonResponse(res, code, data) {
+  res.writeHead(code, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(data));
+}
 
-  // CORS preflight
+// --- HTTP Server ---
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+
+  // CORS
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
-    });
-    res.end();
-    return;
+    res.writeHead(204);
+    return res.end();
   }
 
   // GET /v1/models
-  if (req.method === 'GET' && pathname === '/v1/models') {
-    log(req.method, pathname, 200, Date.now() - start);
+  if (req.method === 'GET' && url.pathname === '/v1/models') {
     return jsonResponse(res, 200, { object: 'list', data: MODELS_LIST });
   }
 
-  // POST /v1/chat/completions
-  if (req.method === 'POST' && pathname === '/v1/chat/completions') {
-    let body;
-    try {
-      body = await readBody(req);
-    } catch {
-      log(req.method, pathname, 400, Date.now() - start);
-      return errorResponse(res, 400, 'Invalid JSON request body');
-    }
-
-    if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
-      log(req.method, pathname, 400, Date.now() - start);
-      return errorResponse(res, 400, 'messages array is required and must not be empty');
-    }
-
-    const anthropicBody = translateRequest(body);
-    const model = anthropicBody.model;
-    const isStream = !!body.stream;
-
-    try {
-      const anthropicRes = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
-        method: 'POST',
-        headers: buildHeaders(req.headers),
-        body: JSON.stringify(anthropicBody),
-      });
-
-      if (!anthropicRes.ok && !isStream) {
-        const errBody = await anthropicRes.text();
-        log(req.method, pathname, anthropicRes.status, Date.now() - start, model);
-        let parsed;
-        try { parsed = JSON.parse(errBody); } catch { parsed = null; }
-        return errorResponse(
-          res,
-          anthropicRes.status,
-          parsed?.error?.message || errBody,
-          parsed?.error?.type || 'api_error'
-        );
-      }
-
-      if (!anthropicRes.ok && isStream) {
-        const errBody = await anthropicRes.text();
-        log(req.method, pathname, anthropicRes.status, Date.now() - start, model);
-        let parsed;
-        try { parsed = JSON.parse(errBody); } catch { parsed = null; }
-        return errorResponse(
-          res,
-          anthropicRes.status,
-          parsed?.error?.message || errBody,
-          parsed?.error?.type || 'api_error'
-        );
-      }
-
-      if (isStream) {
-        await handleStreaming(anthropicRes, res, model);
-        log(req.method, pathname, 200, Date.now() - start, model);
-      } else {
-        const data = await anthropicRes.json();
-        const openaiRes = translateResponse(data, model);
-        log(req.method, pathname, 200, Date.now() - start, model);
-        return jsonResponse(res, 200, openaiRes);
-      }
-    } catch (err) {
-      log(req.method, pathname, 502, Date.now() - start, model);
-      return errorResponse(res, 502, `Upstream error: ${err.message}`, 'api_error');
-    }
-    return;
+  // GET /health
+  if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
+    return jsonResponse(res, 200, {
+      status: 'ok',
+      provider: 'claude-cli',
+      timestamp: new Date().toISOString(),
+    });
   }
 
-  // Health check
-  if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
-    log(req.method, pathname, 200, Date.now() - start);
-    return jsonResponse(res, 200, { status: 'ok', version: '1.0.0' });
+  // POST /v1/chat/completions
+  if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
+    const startTime = Date.now();
+    try {
+      const body = JSON.parse(await readBody(req));
+      const model = body.model || 'claude-sonnet-4';
+      const messages = body.messages || [];
+      const tools = body.tools || null;
+      const stream = body.stream || false;
+
+      const prompt = messagesToPrompt(messages, tools);
+
+      if (stream) {
+        console.log(`[${new Date().toISOString()}] Stream request model=${model}`);
+        return runClaudeStream(prompt, model, res);
+      }
+
+      // Non-streaming: queue to serialize CLI calls
+      const result = await enqueue(() => runClaude(prompt, model, false));
+      const latency = Date.now() - startTime;
+
+      const parsed = tools ? parseToolCalls(result) : { content: result, tool_calls: null };
+
+      const response = {
+        id: `chatcmpl-${randomHex(12)}`,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: parsed.content,
+            ...(parsed.tool_calls ? { tool_calls: parsed.tool_calls } : {}),
+          },
+          finish_reason: parsed.tool_calls ? 'tool_calls' : 'stop',
+        }],
+        usage: {
+          prompt_tokens: Math.ceil(prompt.length / 4),
+          completion_tokens: Math.ceil(result.length / 4),
+          total_tokens: Math.ceil((prompt.length + result.length) / 4),
+        },
+      };
+
+      console.log(`[${new Date().toISOString()}] model=${model} status=200 latency=${latency}ms`);
+      return jsonResponse(res, 200, response);
+
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] Error: ${err.message}`);
+      return jsonResponse(res, 500, {
+        error: { message: err.message, type: 'server_error', param: null, code: null },
+      });
+    }
   }
 
   // 404
-  log(req.method, pathname, 404, Date.now() - start);
-  return errorResponse(res, 404, `Not found: ${pathname}`);
-}
-
-// --- Server ---
-const server = http.createServer(handleRequest);
+  jsonResponse(res, 404, { error: { message: 'Not found', type: 'invalid_request_error' } });
+});
 
 server.listen(PORT, () => {
-  console.log(`\nclaude-oauth-proxy v1.0.0`);
-  console.log(`Listening on http://localhost:${PORT}`);
-  console.log(`Upstream: ${ANTHROPIC_BASE_URL}`);
-  console.log(`Default model: ${DEFAULT_MODEL}`);
-  if (OAUTH_TOKEN) {
-    console.log(`Auth: OAuth token (${OAUTH_TOKEN.slice(0, 16)}...)`);
-  } else {
-    console.warn('\n⚠  No OAuth token found. Set ANTHROPIC_OAUTH_TOKEN or place credentials in ~/.claude/.credentials');
-    console.warn('   Requests will fail unless an x-api-key header is provided.\n');
-  }
+  console.log(`claude-oauth-proxy listening on port ${PORT}`);
+  console.log(`Using Claude CLI: ${CLAUDE_BIN}`);
+  console.log(`Models: ${Object.keys(MODEL_MAP).join(', ')}`);
 });
